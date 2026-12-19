@@ -38,7 +38,8 @@
       "icons/128x128@2x.png"
     ],
     "resources": {
-      "../runtime/qwen-code": "runtime/qwen-code"
+      "../runtime/qwen-code": "runtime/qwen-code",
+      "../auto-router.py": "auto-router.py"
     },
     "macOS": {
       "hardenedRuntime": true,

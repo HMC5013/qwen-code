@@ -277,6 +277,23 @@ fn hardware_stats() -> HardwareStats {
     stats
 }
 
+fn spawn_auto_router(app: &AppHandle) {
+    // Start the local auto model router (127.0.0.1:11435) bundled as a resource.
+    let Ok(resource_dir) = app.path().resource_dir() else { return };
+    let script = resource_dir.join("auto-router.py");
+    if !script.exists() { return; }
+    for python in ["pythonw", "python", "py"] {
+        let mut cmd = std::process::Command::new(python);
+        cmd.arg(&script);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        if cmd.spawn().is_ok() { return; }
+    }
+}
+
 fn main() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -500,7 +517,8 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             let _ = handle.emit("runtime-failed", failure);
         }
     }
-    check_updates_silently(handle.clone());
+    // Custom build: official auto-update disabled (would overwrite customizations).
+    spawn_auto_router(&handle);
     spawn_window_state_flusher(handle);
     Ok(())
 }
