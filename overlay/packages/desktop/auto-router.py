@@ -20,6 +20,8 @@ EXPLICIT = [("qwen2.5-coder:7b", ["用代码模型", "切换到代码模型", "�
             ("qwen3:8b", ["用通用模型", "切换到通用模型", "用qwen3", "切换到qwen3"]),
             ("qwen3-vl:4b", ["用视觉模型", "切换到视觉模型", "用vl", "切换到vl"])]
 SESSION_MODELS = {}
+NO_THINK_MODELS = {"qwen2.5-coder:7b", "qwen3-vl:4b"}
+THINK_FIELDS = ("reasoning_effort", "think", "thinking", "enable_thinking")
 SESSION_LOCK = threading.Lock()
 
 def installed():
@@ -88,11 +90,24 @@ def sticky_pick(messages, have):
 def last_user_text(messages):
     for m in reversed(messages):
         if m.get("role") == "user":
-            c = m.get("content", "")
-            if isinstance(c, str):
-                return c
-            return " ".join(p.get("text", "") for p in c if isinstance(p, dict))
+            text = message_text(m)
+            low = text.lower()
+            if "system-reminder" in low or low.strip().startswith("<system"):
+                continue
+            return text
     return ""
+
+def sanitize_thinking(payload, model):
+    """Drop thinking controls for models that reject them (coder / VL)."""
+    if model not in NO_THINK_MODELS:
+        return payload
+    for field in THINK_FIELDS:
+        payload.pop(field, None)
+    for nest in ("extra_body", "options", "generationConfig"):
+        if isinstance(payload.get(nest), dict):
+            for field in THINK_FIELDS:
+                payload[nest].pop(field, None)
+    return payload
 
 def has_image(messages):
     for m in messages:
@@ -148,10 +163,10 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     model = "qwen3-vl:4b"
                     payload["model"] = model
-                    return self.forward(payload)
+                    return self.forward(sanitize_thinking(payload, model))
             model = sticky_pick(messages, have)
         payload["model"] = model
-        self.forward(payload)
+        self.forward(sanitize_thinking(payload, model))
     def forward(self, payload):
         r = urllib.request.Request(OLLAMA + "/v1/chat/completions",
             data=json.dumps(payload).encode(),
