@@ -13,6 +13,10 @@ jobs:
       - name: Apply custom overlay
         shell: pwsh
         run: Copy-Item -Recurse -Force overlay/* .
+      - name: Install root dependencies
+        run: |
+          corepack enable
+          corepack pnpm install --frozen-lockfile
       - name: Build desktop installer
         working-directory: packages/desktop
         run: |
