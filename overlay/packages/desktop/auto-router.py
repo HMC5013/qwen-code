@@ -3,8 +3,10 @@
 OpenAI-compatible proxy on 127.0.0.1:11435 -> Ollama 127.0.0.1:11434.
 Image -> qwen3-vl:4b describes, then qwen3:8b continues.
 Code -> qwen2.5-coder:7b, reasoning -> deepseek-r1:8b, else qwen3:8b.
-Falls back to qwen3:8b when a specialist model is not installed."""
-import json, urllib.request, urllib.error
+Falls back to qwen3:8b when a specialist model is not installed.
+Sticky routing: one session keeps one model to preserve Ollama KV-cache reuse;
+it may switch once from the general model to a specialist, never back."""
+import hashlib, json, threading, time, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 OLLAMA = "http://127.0.0.1:11434"
@@ -13,6 +15,12 @@ MODELS = {"auto": None, "qwen3:8b": "qwen3:8b", "qwen3-vl:4b": "qwen3-vl:4b",
 CODE_KW = ["代码", "编程", "函数", "bug", "报错", "python", "javascript", "typescript",
            "rust", "html", "css", "脚本", "程序", "debug", "refactor", "重构", "接口", "api"]
 REASON_KW = ["推理", "数学", "证明", "逻辑", "分析为什么", "计算", "方程", "概率", "think"]
+EXPLICIT = [("qwen2.5-coder:7b", ["用代码模型", "切换到代码模型", "用coder", "切换到coder"]),
+            ("deepseek-r1:8b", ["用推理模型", "切换到推理模型", "用deepseek", "切换到deepseek", "用r1", "切换到r1"]),
+            ("qwen3:8b", ["用通用模型", "切换到通用模型", "用qwen3", "切换到qwen3"]),
+            ("qwen3-vl:4b", ["用视觉模型", "切换到视觉模型", "用vl", "切换到vl"])]
+SESSION_MODELS = {}
+SESSION_LOCK = threading.Lock()
 
 def installed():
     try:
@@ -28,6 +36,54 @@ def pick(text, have):
     if any(k in t for k in REASON_KW) and "deepseek-r1:8b" in have:
         return "deepseek-r1:8b"
     return "qwen3:8b"
+
+def message_text(m):
+    c = m.get("content", "")
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return " ".join(p.get("text", "") for p in c if isinstance(p, dict))
+    return ""
+
+def session_key(messages):
+    """Stable per-conversation key: system prompt + first user message."""
+    parts = []
+    for m in messages:
+        if m.get("role") == "system":
+            parts.append(message_text(m)[:2000])
+    for m in messages:
+        if m.get("role") == "user":
+            parts.append(message_text(m)[:1000])
+            break
+    return hashlib.sha256("\n".join(parts).encode("utf-8", "ignore")).hexdigest()
+
+def explicit_model(text, have):
+    t = text.lower().replace(" ", "")
+    for model, phrases in EXPLICIT:
+        if model in have and any(p.replace(" ", "") in t for p in phrases):
+            return model
+    return None
+
+def sticky_pick(messages, have):
+    """Pick a model and keep it for the whole session (KV-cache friendly)."""
+    key = session_key(messages)
+    text = last_user_text(messages)
+    wanted = explicit_model(text, have)
+    with SESSION_LOCK:
+        current = SESSION_MODELS.get(key, (None, 0))[0]
+        if wanted:
+            model = wanted
+        elif current and current in have:
+            # One-way upgrade: general -> specialist once, then stick.
+            candidate = pick(text, have)
+            model = candidate if current == "qwen3:8b" and candidate != current else current
+        else:
+            model = pick(text, have)
+        SESSION_MODELS[key] = (model, time.time())
+        if len(SESSION_MODELS) > 128:  # drop oldest sessions
+            for old in sorted(SESSION_MODELS, key=lambda k: SESSION_MODELS[k][1])[:32]:
+                SESSION_MODELS.pop(old, None)
+    return model
 
 def last_user_text(messages):
     for m in reversed(messages):
@@ -93,7 +149,7 @@ class Handler(BaseHTTPRequestHandler):
                     model = "qwen3-vl:4b"
                     payload["model"] = model
                     return self.forward(payload)
-            model = pick(last_user_text(messages), have)
+            model = sticky_pick(messages, have)
         payload["model"] = model
         self.forward(payload)
     def forward(self, payload):
